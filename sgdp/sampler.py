@@ -1,0 +1,168 @@
+"""Diffusion sampler with frequency-domain guidance for point clouds."""
+
+from __future__ import annotations
+
+from typing import Callable, Optional
+
+import torch
+from torch import nn
+
+from .diffusion import VarianceSchedule
+
+
+class DiffusionSampler:
+    """Sampling controller implementing Algorithm 1 for 3D point clouds."""
+
+    def __init__(
+        self,
+        model,
+        var_sched: VarianceSchedule,
+        frequency_guidance: nn.Module,
+        forward_noise_steps: Optional[int] = None,
+    ) -> None:
+        self.model = model
+        self.var_sched = var_sched
+        self.frequency_guidance = frequency_guidance
+        self.forward_noise_steps = forward_noise_steps
+
+    def get_noised_x(
+        self,
+        x_adv: torch.Tensor,
+        t: int,
+        noise: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Applies the forward diffusion process to ``x_adv`` at timestep ``t``."""
+
+        if noise is None:
+            noise = torch.randn_like(x_adv)
+
+        batch_size = x_adv.size(0)
+        alpha_bar = self.var_sched.alpha_bars[[t] * batch_size].to(
+            device=x_adv.device, dtype=x_adv.dtype
+        )
+        c0 = torch.sqrt(alpha_bar).view(batch_size, 1, 1)
+        c1 = torch.sqrt(1 - alpha_bar).view(batch_size, 1, 1)
+        return c0 * x_adv + c1 * noise
+
+    def _predict_x0(
+        self,
+        x_t: torch.Tensor,
+        t: int,
+        context: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        batch_size = x_t.size(0)
+        beta = self.var_sched.betas[[t] * batch_size].to(
+            device=x_t.device, dtype=x_t.dtype
+        )
+        eps_theta = self.model(x_t, beta=beta, context=context)
+        alpha_bar = self.var_sched.alpha_bars[[t] * batch_size].to(
+            device=x_t.device, dtype=x_t.dtype
+        )
+        c0 = 1.0 / torch.sqrt(alpha_bar).view(batch_size, 1, 1)
+        c1 = torch.sqrt(1 - alpha_bar).view(batch_size, 1, 1)
+        x0_t = c0 * (x_t - c1 * eps_theta)
+        return x0_t
+
+    @staticmethod
+    def _predict_eps(
+        x_t: torch.Tensor,
+        x0: torch.Tensor,
+        alpha_bar: torch.Tensor,
+    ) -> torch.Tensor:
+        batch_size = x_t.size(0)
+        alpha_bar = alpha_bar.view(batch_size, 1, 1)
+        return (x_t - torch.sqrt(alpha_bar) * x0) / torch.sqrt(1 - alpha_bar)
+
+    def purify(
+        self,
+        x_adv: torch.Tensor,
+        context: Optional[torch.Tensor],
+        num_steps: Optional[int] = None,
+        start_step: Optional[int] = None,
+        flexibility: float = 0.0,
+        return_intermediates: bool = False,
+        noise_provider: Optional[Callable[[torch.Tensor, int, str], torch.Tensor]] = None,
+    ):
+        """Purify the observed input, optionally using external paired noise.
+
+        ``noise_provider(like, timestep, stage)`` supplies forward noise and
+        reverse innovations for t > 1. With None, the original global-RNG
+        sampling behavior is preserved. The denoiser and updates are unchanged.
+        """
+
+        device = x_adv.device
+        batch_size = x_adv.size(0)
+
+        if start_step is None:
+            if self.forward_noise_steps is not None:
+                start_t = int(self.forward_noise_steps)
+            elif num_steps is not None:
+                start_t = int(num_steps)
+            else:
+                start_t = self.var_sched.num_steps
+        else:
+            start_t = int(start_step)
+
+        if start_t <= 0 or start_t > self.var_sched.num_steps:
+            raise ValueError(
+                "start_step must lie in the range [1, var_sched.num_steps]"
+            )
+
+
+        if num_steps is None:
+            stop_t = 0
+        else:
+            if num_steps <= 0:
+                raise ValueError("num_steps must be positive when provided")
+            if num_steps > start_t:
+                raise ValueError("num_steps cannot exceed start_step")
+            stop_t = start_t - num_steps
+
+        reference_points = x_adv.detach()
+
+        # forward noising
+        noise = (torch.randn_like(x_adv) if noise_provider is None
+                 else noise_provider(x_adv, start_t, "forward"))
+        x_t = self.get_noised_x(x_adv, start_t, noise=noise)
+
+        intermediates = {}
+        for t in range(start_t, stop_t, -1):
+            if t > 1:
+                z = (torch.randn_like(x_t) if noise_provider is None
+                     else noise_provider(x_t, t, "reverse"))
+            else:
+                z = torch.zeros_like(x_t)
+
+            alpha = self.var_sched.alphas[t].to(device=device, dtype=x_adv.dtype)
+            alpha_bar_t = self.var_sched.alpha_bars[t].to(
+                device=device, dtype=x_adv.dtype
+            )
+            sigma = self.var_sched.get_sigmas(t, flexibility)
+            sigma = torch.as_tensor(sigma, device=device, dtype=x_adv.dtype).view(
+                1, 1, 1
+            )
+
+            x0_pred = self._predict_x0(x_t, t, context)
+
+            if self.frequency_guidance is not None:
+                x0_guided = self.frequency_guidance(x0_pred, reference_points)
+            else:
+                x0_guided = x0_pred
+
+            eps = self._predict_eps(
+                x_t,
+                x0_guided,
+                self.var_sched.alpha_bars[[t] * batch_size].to(
+                    device=device, dtype=x_adv.dtype
+                ),
+            )
+            c0 = 1.0 / torch.sqrt(alpha)
+            c1 = (1 - alpha) / torch.sqrt(1 - alpha_bar_t)
+            x_next = c0 * (x_t - c1 * eps) + sigma * z
+
+            if return_intermediates:
+                intermediates[t] = x_t.detach()
+
+            x_t = x_next
+
+        return (x_t, intermediates) if return_intermediates else x_t
