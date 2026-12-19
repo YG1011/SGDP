@@ -1,6 +1,6 @@
 # SGDP
 
-Spectral-Guided Diffusion Purification for Robust 3D Point Cloud Recognition.
+Spectral-Guided Diffusion Purification for Robust 3D Point Cloud Recognition(AAAI2027).
 
 The package contains the conditional diffusion model, the graph Fourier transform, and the reverse sampler with amplitude (ASE) and direction (SDA) guidance.
 
